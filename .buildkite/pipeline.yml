@@ -1,11 +1,92 @@
+env:
+  NUGET_ENABLE_LEGACY_CSPROJ_PACK: "true"
+
 steps:
-  - label: ":pipeline: Generate pipeline"
-    key: "pipeline"
-    agents:
-      queue: "default-debian-amd64"
+  # Windows also takes the Windows C API and publishes the package; Linux does neither.
+  # The difference is inside the list of downloads, so there is one step per OS.
+  #
+  # Linux runs without a container: RHEL7, and so bureau14/builder:rhel7, does
+  # not ship the dependencies that dotnet 6 and 8 need (libicu76). Once the
+  # builder moves to RHEL8, dotnet can go into the builder image.
+  - step_id: build
+    label: Build
+    matrix:
+      setup:
+        platform: [linux-amd64-core2]
+        build_type: [Release]
+        dotnet: ["6", "8"]
     env:
-      BUILDKITE_PIPELINE_VENV: "/tmp/qdb-api-dotnet-buildkite-venv-${BUILDKITE_BUILD_ID}-${BUILDKITE_JOB_ID}"
-    commands:
-      - 'python3 -m venv "$$BUILDKITE_PIPELINE_VENV"'
-      - '"$$BUILDKITE_PIPELINE_VENV/bin/python" -m pip install -r .buildkite/requirements.txt'
-      - '"$$BUILDKITE_PIPELINE_VENV/bin/python" .buildkite/pipeline.py | buildkite-agent pipeline upload'
+      BUILD_CONFIGURATION: "{{matrix.build_type}}"
+      DOTNET_VERSION: "{{matrix.dotnet}}.0"
+      DOTNET_PATH: $$QDB_CICD_AGENT_DOTNET
+    timeout_in_minutes: 20
+    commands: &commands
+      - echo "+++ Build"
+      - bash scripts/cicd/10.build.sh
+      - echo "+++ Start Services"
+      - bash scripts/tests/setup/start-services.sh
+      - echo "+++ Test"
+      - bash scripts/cicd/20.test.sh
+      - echo "+++ Package"
+      - bash scripts/cicd/30.package.sh
+    plugins:
+      - bureau14/qdb-artifacts#master:
+          download:
+            clean: true
+            # Linux jobs do not produce NuGet packages: they take the Linux
+            # native library plus the qdb server and utils needed for tests.
+            projects:
+              - &server_and_utils
+                project_id: quasardb-build
+                step: build
+                output-dir: qdb/bin
+                extract: true
+                files: ["*-server.tar.zst!bin/*", "*-utils.tar.zst!bin/*"]
+              - &linux_c_api
+                project_id: quasardb-build
+                step: build
+                output-dir: Quasardb/linux
+                extract: true
+                variant: linux-core2-release
+                files: ["*-c-api.tar.zst!lib/*.so"]
+      - &report
+        bureau14/qdb-test-report#master:
+          job:
+            junit_input_path: "test-results/junit/*.xml"
+
+  - step_id: build
+    label: Build
+    matrix:
+      setup:
+        platform: [windows-amd64-core2]
+        build_type: [Release]
+        dotnet: ["6", "8"]
+    env:
+      BUILD_CONFIGURATION: "{{matrix.build_type}}"
+      DOTNET_VERSION: "{{matrix.dotnet}}.0"
+    timeout_in_minutes: 20
+    commands: *commands
+    plugins:
+      - bureau14/qdb-artifacts#master:
+          download:
+            clean: true
+            projects:
+              - *server_and_utils
+              - project_id: quasardb-build
+                step: build
+                output-dir: Quasardb/win64
+                extract: true
+                variant: windows-core2-release
+                files: ["*-c-api.tar.zst!bin/*.dll"]
+              # NuGet packaging runs on Windows, but the package is cross-platform:
+              # Quasardb.nuspec includes both win64/qdb_api.dll and
+              # linux/libqdb_api.so from the Quasardb build output. Keep all
+              # C APIs dependency explicit here so the Windows package job has both
+              # native payloads before dotnet build copies them into bin/Release.
+              - *linux_c_api
+          # Packaging is done only on Windows (multiplatform).
+          upload:
+            files: ["packaging/*"]
+            base_dir: packaging
+          promote: {}
+      - *report
